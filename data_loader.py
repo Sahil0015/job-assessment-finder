@@ -1,7 +1,7 @@
 import pandas as pd
 from typing import List
 from langchain.schema import Document
-from config import ASSESSMENT_TYPES
+from config import ASSESSMENT_TYPES, extract_url_slug, normalize_url, to_solutions_url
 
 
 class DataLoader:
@@ -22,6 +22,11 @@ class DataLoader:
         missing = set(required_cols) - set(df.columns)
         if missing:
             raise ValueError(f"Missing columns in assessments CSV: {missing}")
+        
+        # Add normalized URL and slug for matching
+        df['url_normalized'] = df['url'].apply(normalize_url)
+        df['url_solutions'] = df['url'].apply(to_solutions_url)
+        df['url_slug'] = df['url'].apply(extract_url_slug)
 
         return df
 
@@ -73,28 +78,52 @@ class DataLoader:
             # Extract test name parts for better keyword matching
             test_name = str(row['test_name'])
             description = str(row['Description'])
+            job_levels = str(row.get('Job levels', '')) if pd.notna(row.get('Job levels')) else ''
+            assessment_length = str(row.get('Assessment length', '')) if pd.notna(row.get('Assessment length')) else ''
             
-            # ENRICHED content: include test name multiple times and all relevant info
-            # This helps both BM25 (keyword) and semantic search
+            # Extract keywords from test name for better matching
+            # E.g., "Core Java (Entry Level) (New)" -> java, entry level
+            name_keywords = test_name.lower().replace('(', ' ').replace(')', ' ').replace('-', ' ')
+            
+            # HEAVILY ENRICHED content for better retrieval matching
+            # Include keywords multiple times and in different forms
             content = f"""
 {test_name}
 
 {description}
 
 Assessment Type: {', '.join(test_types)}
+Job Levels: {job_levels}
+Duration: {assessment_length}
 
+Keywords: {name_keywords}
 Test Name: {test_name}
-Test Category: {row['test_type']}
-Types: {', '.join(test_types)}
+Category Codes: {row['test_type']}
+Full Category Names: {', '.join(test_types)}
+Suitable For: {job_levels}
+
+This assessment measures: {description[:200]}
             """.strip()
             
-            # Keep only essential metadata for retrieval
+            # Store multiple URL formats for flexible matching
+            # url: original from assessments.csv
+            # url_normalized: canonical form 
+            # url_solutions: train.csv format with /solutions/
+            # url_slug: just the assessment identifier for matching
             metadata = {
                 'url': row['url'],
-                'test_name': test_name
+                'url_normalized': row.get('url_normalized', normalize_url(row['url'])),
+                'url_solutions': row.get('url_solutions', to_solutions_url(row['url'])),
+                'url_slug': row.get('url_slug', extract_url_slug(row['url'])),
+                'test_name': test_name,
+                'test_type': row['test_type'],
+                'job_levels': job_levels,
+                'assessment_length': assessment_length
             }
             
             documents.append(Document(page_content=content, metadata=metadata))
+
+        return documents
 
         return documents
 

@@ -1,5 +1,5 @@
 """Aggressive Multi-Strategy Retriever for Maximum Recall"""
-from typing import List, Set
+from typing import List, Set, Dict
 from langchain.schema import Document
 from langchain_community.retrievers import BM25Retriever
 from langchain.retrievers import EnsembleRetriever
@@ -23,6 +23,12 @@ class FlexibleRetriever:
         """
         self.vector_store = vector_store
         self.documents = documents
+        
+        # Build URL to document index for fast lookup
+        self.url_to_doc: Dict[str, Document] = {}
+        for doc in documents:
+            if hasattr(doc, 'metadata') and 'url' in doc.metadata:
+                self.url_to_doc[doc.metadata['url']] = doc
         
         # Semantic retriever from vector store
         self.semantic_retriever = vector_store.as_retriever(
@@ -64,6 +70,9 @@ class FlexibleRetriever:
             r'\bdata entry\b', r'\btyping\b', r'\badministrative\b', r'\bclerical\b',
             r'\bhealthcare\b', r'\bnursing\b', r'\bmedical\b', r'\bpharmacy\b',
             r'\bretail\b', r'\bbanking\b', r'\binsurance\b', r'\bhospitality\b',
+            r'\bselenium\b', r'\btesting\b', r'\bqa\b', r'\bautomation\b',
+            r'\bcss\b', r'\bhtml\b', r'\bexcel\b', r'\bword\b', r'\bpowerpoint\b',
+            r'\btableau\b', r'\bpower bi\b', r'\bseo\b', r'\bcontent\b', r'\bwriter\b',
         ]
         
         terms = []
@@ -106,6 +115,7 @@ class FlexibleRetriever:
         2. BM25 on full query
         3. BM25 on extracted key terms
         4. Hybrid search on full query
+        5. Direct keyword matching in test names
         
         Args:
             query: Search query
@@ -117,17 +127,21 @@ class FlexibleRetriever:
         
         seen_urls: Set[str] = set()
         all_docs: List[Document] = []
+        priority_docs: List[Document] = []  # Documents with direct keyword matches
         
-        def add_docs(docs: List[Document], source: str):
+        def add_docs(docs: List[Document], source: str, is_priority: bool = False):
             added = 0
             for doc in docs:
                 if hasattr(doc, 'metadata') and 'url' in doc.metadata:
                     url = doc.metadata['url']
                     if url not in seen_urls:
                         seen_urls.add(url)
-                        all_docs.append(doc)
+                        if is_priority:
+                            priority_docs.append(doc)
+                        else:
+                            all_docs.append(doc)
                         added += 1
-            print(f"    {source}: +{added} new (total: {len(all_docs)})")
+            print(f"    {source}: +{added} new (total: {len(all_docs) + len(priority_docs)})")
         
         # Strategy 1: Semantic search on full query
         try:
@@ -161,8 +175,46 @@ class FlexibleRetriever:
         except Exception as e:
             print(f"    ⚠️ Hybrid search failed: {e}")
         
-        print(f"  Total unique candidates: {len(all_docs)}")
-        return all_docs
+        # Strategy 5: Direct test name matching for technical keywords
+        if key_terms:
+            matched_docs = self._find_docs_by_test_name(key_terms, seen_urls)
+            if matched_docs:
+                for doc in matched_docs:
+                    seen_urls.add(doc.metadata['url'])
+                    priority_docs.append(doc)
+                print(f"    Direct name match: +{len(matched_docs)} priority docs")
+        
+        print(f"  Total unique candidates: {len(all_docs) + len(priority_docs)}")
+        
+        # Return priority docs first, then regular docs
+        return priority_docs + all_docs
+    
+    def _find_docs_by_test_name(self, keywords: List[str], exclude_urls: Set[str]) -> List[Document]:
+        """
+        Find documents where the test name contains any of the keywords.
+        This ensures technical skill tests are prioritized when relevant keywords are in query.
+        """
+        matched = []
+        for doc in self.documents:
+            url = doc.metadata.get('url', '')
+            if url in exclude_urls:
+                continue
+            
+            test_name = doc.metadata.get('test_name', '').lower()
+            content_lower = doc.page_content.lower()
+            
+            for kw in keywords:
+                kw_lower = kw.lower()
+                # Check if keyword appears in test name or very prominently in content
+                if kw_lower in test_name:
+                    matched.append(doc)
+                    break
+                # Also check URL slug
+                elif kw_lower in url.lower():
+                    matched.append(doc)
+                    break
+        
+        return matched
     
     def retrieve_parallel(self, technical_query: str, soft_query: str, role_query: str, k_per_aspect: int = 30) -> List[Document]:
         """
